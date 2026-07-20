@@ -27,6 +27,48 @@ if (!fs.existsSync(SETTINGS_FILE)) {
 const readJSON = f => JSON.parse(fs.readFileSync(f, 'utf8'));
 const writeJSON = (f, d) => fs.writeFileSync(f, JSON.stringify(d, null, 2));
 
+// ----- 健壮的 JSON 解析（用于解析 LLM 返回内容） -----
+// 尝试多种回退策略解析可能格式不规范的 JSON 响应
+function parseJSONResponse(rawContent) {
+  const content = (rawContent || '').trim();
+
+  // 1) 直接尝试标准解析
+  try {
+    const parsed = JSON.parse(content);
+    if (Array.isArray(parsed)) return parsed;
+  } catch (e) { /* fall through */ }
+
+  // 2) 去掉代码围栏标记（```json ... ``` 或 ``` ... ```）
+  let stripped = content;
+  stripped = stripped.replace(/^```json/i, '').replace(/^```/, '');
+  stripped = stripped.replace(/```$/, '');
+  stripped = stripped.trim();
+  try {
+    const parsed = JSON.parse(stripped);
+    if (Array.isArray(parsed)) return parsed;
+  } catch (e) { /* fall through */ }
+
+  // 3) 提取第一个 [ 到最后一个 ] 之间的子串
+  const firstBracket = stripped.indexOf('[');
+  const lastBracket = stripped.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+    const extracted = stripped.slice(firstBracket, lastBracket + 1);
+    try {
+      const parsed = JSON.parse(extracted);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (e) { /* fall through */ }
+  }
+
+  // 4) 全部失败：记录原始响应以便调试，并抛出友好的错误
+  console.error('Failed to parse AI JSON response. Raw response length:', content.length);
+  console.error('Raw AI response (first 2000 chars):', content.slice(0, 2000));
+  console.error('Raw AI response (last 2000 chars):', content.slice(-2000));
+  throw new Error(
+    'The AI response could not be parsed as valid JSON. This usually happens when the word list is too large ' +
+    'and the response gets cut off, or the AI returned malformed JSON. Try uploading fewer words at a time (50-100 words).'
+  );
+}
+
 // ----- 字典查询 -----
 app.get('/api/dictionary/:word', async (req, res) => {
   try {
@@ -75,42 +117,92 @@ app.delete('/api/sets/:id', (req, res) => {
 });
 
 // ----- AI 批量生成（混淆性增强） -----
+const MAX_WORDS_PER_REQUEST = 200;
+const RECOMMENDED_MAX_WORDS = 100;
+
 app.post('/api/sets/bulk-generate', async (req, res) => {
   try {
     const { name, words: rawWords } = req.body;
     if (!name || !Array.isArray(rawWords) || rawWords.length === 0)
       return res.status(400).json({ error: 'Invalid data' });
 
+    if (rawWords.length > MAX_WORDS_PER_REQUEST) {
+      return res.status(400).json({
+        error: `Too many words (${rawWords.length}). Please split your list into batches of ${RECOMMENDED_MAX_WORDS} words or fewer and upload them separately.`
+      });
+    }
+    if (rawWords.length > RECOMMENDED_MAX_WORDS) {
+      console.error(`Warning: bulk-generate request with ${rawWords.length} words (recommended max is ${RECOMMENDED_MAX_WORDS}). Response may be truncated.`);
+    }
+
     const settings = readJSON(SETTINGS_FILE);
     if (!settings.apiKey) throw new Error('API key not configured');
 
-    const prompt = `Generate a vocabulary quiz for these words: ${JSON.stringify(rawWords)}.
-For each word, create a JSON object with:
-- "word": the word itself
+    // 使用换行分隔的单词列表，而不是 JSON.stringify，避免在 prompt 中引入额外的转义问题
+    const wordListText = rawWords.map(w => `- ${w}`).join('\n');
+
+    const prompt = `Generate a vocabulary quiz for the following words (one per line):
+${wordListText}
+
+For each word, create a JSON object with these exact fields:
+- "word": the word itself (string)
 - "definition": a clear, simple English definition (max 10 words, basic vocabulary)
-- "defDistractors": 3 incorrect definitions, each in simple English, of similar length (±2 words). They must sound plausible but be definitely wrong; avoid obvious keyword matches.
-- "wordDistractors": 3 incorrect words that are similar in spelling, sound, or meaning, making it hard to guess. Use common words students might confuse.
-- "sentences": 2 natural example sentences.
-- "fillBlank": a sentence with a blank "______" and the word's base form in parentheses immediately after (e.g., "She ______ (go) to school."). The student must fill the blank with the correct grammatical form (tense, plural, etc.). Provide the correct answer as "fillAnswer".
+- "defDistractors": an array of exactly 3 incorrect definitions, each in simple English, of similar length (±2 words). They must sound plausible but be definitely wrong; avoid obvious keyword matches.
+- "wordDistractors": an array of exactly 3 incorrect words that are similar in spelling, sound, or meaning, making it hard to guess. Use common words students might confuse.
+- "sentences": an array of exactly 2 natural example sentences.
+- "fillBlank": a sentence with a blank "______" and the word's base form in parentheses immediately after (e.g., "She ______ (go) to school."). The student must fill the blank with the correct grammatical form (tense, plural, etc.).
+- "fillAnswer": the correct answer for the fillBlank sentence (string)
 - "detailedDefinition": a comprehensive dictionary-style definition with part of speech and usage note.
 
-Return ONLY a JSON array, no extra text.`;
+IMPORTANT JSON FORMATTING RULES:
+- Return ONLY a valid JSON array, with no extra text, no markdown code fences, and no commentary before or after it.
+- All strings MUST use double quotes and any double quotes, backslashes, or newlines inside a string value MUST be properly escaped (e.g. \\" for a quote, \\\\ for a backslash).
+- Do NOT leave any string unterminated. Every string must start and end with a double quote on the same logical value.
+- Do NOT truncate the output. Make sure the array is fully closed with a final "]".
+
+Example of the exact structure expected (for illustration only, with two words):
+[
+  {
+    "word": "example",
+    "definition": "a thing that shows how something works",
+    "defDistractors": ["a type of food", "a place to sleep", "a color of paint"],
+    "wordDistractors": ["exemplar", "sample", "expel"],
+    "sentences": ["This is an example sentence.", "Can you give me an example?"],
+    "fillBlank": "This is an ______ (example) of good writing.",
+    "fillAnswer": "example",
+    "detailedDefinition": "noun. A representative form or pattern; something that demonstrates a rule or serves as a model."
+  }
+]
+
+Return ONLY the JSON array described above.`;
 
     const response = await axios.post('https://api.deepseek.com/v1/chat/completions', {
       model: 'deepseek-chat',
       messages: [{ role: 'user', content: prompt }],
       temperature: 0.8,
-      max_tokens: 8000
+      max_tokens: 20000
     }, {
       headers: { 'Authorization': `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
-      timeout: 60000
+      timeout: 90000
     });
 
-    let content = response.data.choices[0].message.content.trim();
-    if (content.startsWith('```json')) content = content.slice(7, -3).trim();
-    else if (content.startsWith('```')) content = content.slice(3, -3).trim();
-    const generated = JSON.parse(content);
-    if (!Array.isArray(generated)) throw new Error('Invalid AI response');
+    const rawContent = response.data.choices[0].message.content;
+    let generated;
+    try {
+      generated = parseJSONResponse(rawContent);
+    } catch (parseErr) {
+      return res.status(502).json({
+        error: parseErr.message,
+        hint: rawWords.length > RECOMMENDED_MAX_WORDS
+          ? `You submitted ${rawWords.length} words. Try splitting your list into smaller batches (${RECOMMENDED_MAX_WORDS} or fewer) and uploading again.`
+          : 'Please try again. If the problem persists, try uploading a smaller batch of words.'
+      });
+    }
+
+    if (!Array.isArray(generated) || generated.length === 0) {
+      console.error('AI response parsed but was not a valid non-empty array:', JSON.stringify(generated).slice(0, 500));
+      return res.status(502).json({ error: 'Invalid AI response: expected a non-empty JSON array of words.' });
+    }
 
     const sets = readJSON(SETS_FILE);
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -124,7 +216,7 @@ Return ONLY a JSON array, no extra text.`;
     console.error(e);
     if (e.response?.status === 401) return res.status(401).json({ error: 'Invalid API key' });
     if (e.response?.status === 429) return res.status(429).json({ error: 'Quota exceeded' });
-    if (e.code === 'ECONNABORTED') return res.status(504).json({ error: 'Timeout' });
+    if (e.code === 'ECONNABORTED') return res.status(504).json({ error: 'Timeout. Try uploading fewer words at a time.' });
     res.status(500).json({ error: e.message });
   }
 });
